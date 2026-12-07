@@ -11,6 +11,9 @@ import requests
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
+import threading
+import time
+from requests.adapters import HTTPAdapter
 
 
 load_dotenv()
@@ -125,6 +128,98 @@ def _normalize_product_page(
     }
 
 
+DEFAULT_PRODUCT_QPS = 5.0
+
+
+def _resolve_product_qps(default: float = DEFAULT_PRODUCT_QPS) -> float:
+    raw = os.environ.get("HANDAAS_PRODUCT_QPS")
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = float(str(raw).strip())
+    except ValueError:
+        return default
+    if val != val or val == float("inf") or val == float("-inf"):
+        return default
+    return val
+
+
+_RATE_LIMIT_SLEEP = time.sleep
+
+
+class _ProductRateLimiter:
+    """相同 product_id 的单机频率限制器（默认 5 QPS，不同商品互不阻塞）。"""
+
+    def __init__(self, qps=None, sleep_fn=None):
+        self._fixed_qps = qps
+        self._sleep = sleep_fn or _RATE_LIMIT_SLEEP
+        self._lock = threading.Lock()
+        self._next_allowed = {}
+
+    def _qps(self) -> float:
+        return _resolve_product_qps() if self._fixed_qps is None else self._fixed_qps
+
+    def acquire(self, product_id: str) -> float:
+        qps = self._qps()
+        if qps <= 0 or not product_id:
+            return 0.0
+        interval = 1.0 / qps
+        with self._lock:
+            now = time.monotonic()
+            if len(self._next_allowed) > 1024:
+                self._next_allowed = {k: v for k, v in self._next_allowed.items() if v > now}
+            scheduled = self._next_allowed.get(product_id, now)
+            if scheduled < now:
+                scheduled = now
+            self._next_allowed[product_id] = scheduled + interval
+            wait = scheduled - now
+        if wait > 0:
+            self._sleep(wait)
+        return wait
+
+    def reset(self, product_id=None) -> None:
+        with self._lock:
+            if product_id is None:
+                self._next_allowed.clear()
+            else:
+                self._next_allowed.pop(product_id, None)
+
+
+_PRODUCT_RATE_LIMITER = _ProductRateLimiter()
+
+
+_HTTP_SESSION_LOCK = threading.Lock()
+_HTTP_SESSION = None
+
+
+def _get_http_session():
+    global _HTTP_SESSION
+    if _HTTP_SESSION is None:
+        with _HTTP_SESSION_LOCK:
+            if _HTTP_SESSION is None:
+                sess = requests.Session()
+                adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+                sess.mount("https://", adapter)
+                sess.mount("http://", adapter)
+                _HTTP_SESSION = sess
+    return _HTTP_SESSION
+
+
+def _is_unpatched_requests_post() -> bool:
+    fn = getattr(requests, "post", None)
+    return (
+        callable(fn)
+        and getattr(fn, "__module__", "") == "requests.api"
+        and getattr(fn, "__name__", "") == "post"
+    )
+
+
+def _post_gateway(url, **kwargs):
+    if not _is_unpatched_requests_post():
+        return requests.post(url, **kwargs)
+    return _get_http_session().post(url, **kwargs)
+
+
 def call_api(product_id: str, params: dict[str, Any]) -> Any:
     """
     调用 HandaaS Integrator Gateway，并返回响应中的 data。
@@ -157,7 +252,8 @@ def call_api(product_id: str, params: dict[str, Any]) -> Any:
     url = f"{GATEWAY_BASE_URL}/{quote(integrator_id, safe='')}"
 
     try:
-        response = requests.post(
+        _PRODUCT_RATE_LIMITER.acquire(product_id)
+        response = _post_gateway(
             url,
             data=call_params,
             timeout=_request_timeout(),
@@ -425,6 +521,88 @@ def main(argv: list[str] | None = None) -> int:
     mcp.run(transport=transport)
     return 0
 
+
+
+
+# =============================================================================
+# 领域深度分析内化增强工具（原实验期跨源验证高价值工具合并入本服务，实现单 MCP 闭环）
+# =============================================================================
+
+@mcp.tool()
+def goods_patent_stats(matchKeyword: str, keywordType: str = None) -> dict:
+    """
+    该接口的功能是根据提供的企业信息查询企业的专利情况，包括专利状态分布、专利申请与授权趋势、以及按专利类型分布的专利数量等。此接口可用于企业内部专利管理与分析、行业竞争态势研究、以及投资者评估企业创新能力和技术储备时的数据支持。通常适用于需要了解企业在专利方面详细布局的场景，如市场分析、科技项目评估、以及法律诉讼风险评估等。
+
+
+    请求参数:
+    - matchKeyword: 匹配关键词 类型：string - 企业名称/注册号/统一社会信用代码/企业id，如果没有企业全称则先调取fuzzy_search接口获取企业全称。
+    - keywordType: 主体类型 类型：select - 主体类型枚举（name：企业名称，nameId：企业id，regNumber：注册号，socialCreditCode：统一社会信用代码）
+
+    返回参数:
+    - patentDivAppLegalStat: 专利状态分布 类型：list of dict
+        - patentCount: 专利数量 类型：int
+        - patentDivAppLegal: 专利状态名称 类型：string
+    - patentTypeAppTimeStat: 专利申请趋势 类型：list of dict
+        - appearanceDesignPatentCount: 外观设计专利数量 类型：int
+        - inventionLicPatentCount: 发明授权专利数量 类型：int
+        - inventionAppPatentCount: 发明申请专利数量 类型：int
+        - utilityModelPatentCount: 实用新型专利数量 类型：int
+        - year: 年份 类型：string
+    - patentTypePubTimeStat: 专利授权趋势 类型：list of dict
+        - inventionAppPatentCount: 发明申请专利数量 类型：int
+        - inventionLicPatentCount: 发明授权专利数量 类型：int
+        - utilityModelPatentCount: 实用新型专利数量 类型：int
+        - appearanceDesignPatentCount: 外观设计专利数量 类型：int
+        - year: 年份 类型：string
+    - patentTypeStat: 专利类型分布 类型：dict
+        - inventionAppPatentCount: 发明申请专利数量 类型：int
+        - inventionLicPatentCount: 发明授权专利数量 类型：int
+        - utilityModelPatentCount: 实用新型专利数量 类型：int
+        - appearanceDesignPatentCount: 外观设计专利数量 类型：int
+    """
+    # 构建请求参数
+    params = {
+        'matchKeyword': matchKeyword,
+        'keywordType': keywordType,
+    }
+
+    # 过滤None值
+    params = {k: v for k, v in params.items() if v is not None}
+
+    # 调用API
+    return call_api('66d5b7df537c3f61d646c230', params)
+
+
+@mcp.tool()
+def goods_trademark_profile(matchKeyword: str, keywordType: str = None) -> dict:
+    """
+    该接口的功能是根据输入的企业标识信息（如企业名称、注册号等），返回与该企业相关的商标概况信息，包括商标总数、商标类别、商标状态列表等。这一接口的主要用途在于帮助企业、法律顾问、知识产权代理机构、竞争对手和市场研究人员快速获取某企业的商标注册情况，以便进行市场分析、竞争对手跟踪、企业决策、风险评估及品牌保护等场景。这可用于企业在商标管理过程中，监控自己的商标资产，或用于竞争对手分析，通过了解竞争对手的商标布局判断其市场策略。
+
+
+    请求参数:
+    - matchKeyword: 匹配关键词 类型：string - 企业名称/注册号/统一社会信用代码/企业id，如果没有企业全称则先调取fuzzy_search接口获取企业全称。
+    - keywordType: 主体类型 类型：select - 主体类型枚举（name：企业名称，nameId：企业id，regNumber：注册号，socialCreditCode：统一社会信用代码)
+
+    返回参数:
+    - tmTypeList: 涵盖商标类别 类型：list of string
+    - tmCount: 商标数量 类型：int
+    - tmNumberThisYear: 最近一年申请商标数 类型：int
+    - tmInvalidNumber: 无效商标数 类型：int
+    - tmStatusList: 商标状态列表 类型：list of srting
+    - tmValidNumber: 有效商标数 类型：int
+    - tmStatusStat: 商标状态统计 类型：dict
+    """
+    # 构建请求参数
+    params = {
+        'matchKeyword': matchKeyword,
+        'keywordType': keywordType,
+    }
+
+    # 过滤None值
+    params = {k: v for k, v in params.items() if v is not None}
+
+    # 调用API
+    return call_api('671357d127ab3417e1f3f21b', params)
 
 if __name__ == "__main__":
     raise SystemExit(main())
