@@ -12,11 +12,13 @@
 - 🌍 海外店铺商品目录查询
 - 🏷️ 美业企业品牌与产品功效分析
 - 🛒 国内及全球网店渠道分析
+- 💡 企业专利结构与年度申请趋势统计
+- ™️ 企业商标概况与类别分布查询
 
 ## 服务设计说明
 
 - 服务定位为“零售商品动态”，以商品发现、企业商品盘点和渠道变化分析为主要使用场景。
-- 服务按实际使用对象提供 6 个 Tool，不按上游 API 数量平铺工具。
+- 服务按实际使用对象提供 8 个 Tool，不按上游 API 数量平铺工具。
 - 用户只提供企业简称时，先用 `goods_enterprise_search` 获取企业全称或稳定 ID。
 - 企业商品与海外店铺商品分别提供独立 Tool，避免同一个参数在不同来源中表达不同对象。
 - `goods_enterprise_products` 可选择零售商品或电商商品，但单次调用只访问一个 Product ID。
@@ -143,6 +145,8 @@ python server/mcp_server.py streamable-http
 | `goods_brand` | `view=product_overview` 美业品牌产品功效概况 | `66d5b7e1537c3f61d646c573` |
 | `goods_channel` | `source=domestic_store` 企业电商店铺信息 | `66c702b725f04ab44cd24c83` |
 | `goods_channel` | `source=global_store` 企业国内外网店明细 | `672b3125338beb3ec2f5dc43` |
+| `goods_patent_stats` | 专利统计 | `66d5b7df537c3f61d646c230` |
+| `goods_trademark_profile` | 商标概况 | `671357d127ab3417e1f3f21b` |
 
 ### 1. goods_enterprise_search
 
@@ -224,6 +228,34 @@ python server/mcp_server.py streamable-http
 - `source`（可选）：`domestic_store` 国内电商店铺；`global_store` 国内外网店。
 - `keywordType`（可选）：企业标识类型。
 - `pageIndex`、`pageSize`（可选）：仅国内店铺使用，`pageSize` 最大 50。
+
+### 7. goods_patent_stats
+
+**功能**：专利统计。查询企业专利统计概况，返回专利总量、专利类型分布（发明/实用新型/外观设计）、法律状态分布及历年申请与授权趋势。
+
+**主要参数**：
+
+- `matchKeyword`（必需）：匹配关键词 - 企业名称/注册号/统一社会信用代码/企业id，如果没有企业全称则先调取fuzzy_search接口获取企业全称。
+- `keywordType`（可选）：主体类型 - 主体类型枚举（name：企业名称，nameId：企业id，regNumber：注册号，socialCreditCode：统一社会信用代码）
+
+**返回**：
+
+- 专利总量、按类型分布（发明、实用新型、外观设计）统计
+- 按法律状态分布及历年申请/授权趋势统计列表
+
+### 8. goods_trademark_profile
+
+**功能**：商标概况。查询企业商标概况统计，返回商标总量、有效/在申/无效状态分布及 45 类国际分类分布，用于核验线上商品或店铺的品牌自主权属底座。
+
+**主要参数**：
+
+- `matchKeyword`（必需）：匹配关键词 - 企业名称/注册号/统一社会信用代码/企业id，如果没有企业全称则先调取fuzzy_search接口获取企业全称。
+- `keywordType`（可选）：主体类型 - 主体类型枚举（name：企业名称，nameId：企业id，regNumber：注册号，socialCreditCode：统一社会信用代码)
+
+**返回**：
+
+- 商标总量、法律状态分布（已注册/申请中/无效等）统计
+- 国际分类分布与历年商标申请趋势统计
 
 ## 使用场景
 
